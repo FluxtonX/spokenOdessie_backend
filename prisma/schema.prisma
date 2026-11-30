@@ -105,6 +105,8 @@ model User {
   recoveryCodes         MfaRecoveryCode[]
   auditLogs             SecurityAuditLog[]
   sessions              UserSession[]
+  supportRequests       SupportTicket[]     @relation("SupportRequester")
+  supportMessages       SupportMessage[]    @relation("SupportMessageAuthor")
   passwordChangedAt     DateTime?
   loginNotifications    Boolean           @default(true)
   notificationPreferences Json?           @default("{\"followerActivity\":true,\"familyActivity\":true,\"memoryInteractions\":true,\"securityAlerts\":true,\"loginNotifications\":true}")
@@ -738,6 +740,103 @@ model SecurityAuditLog {
   @@index([userId])
   @@index([action])
   @@index([createdAt])
+}
+
+model SupportTicket {
+  id                    String               @id @default(uuid())
+  ticketNumber          String               @unique
+  requesterUserId       String?
+  requesterUser         User?                @relation("SupportRequester", fields: [requesterUserId], references: [id], onDelete: SetNull)
+  requesterEmail        String
+  requesterName         String?
+  guestEmailVerifiedAt  DateTime?
+  category              String
+  subject               String
+  status                String               @default("OPEN")
+  priority              String               @default("NORMAL")
+  assignedAdminEmail    String?
+  firstResponseAt       DateTime?
+  lastMessageAt         DateTime             @default(now())
+  solvedAt              DateTime?
+  closedAt              DateTime?
+  idempotencyKey        String
+  messages              SupportMessage[]
+  guestTokens           SupportGuestToken[]
+  emailOutbox           SupportEmailOutbox[]
+  createdAt             DateTime             @default(now())
+  updatedAt             DateTime             @updatedAt
+
+  @@unique([requesterEmail, idempotencyKey])
+  @@index([requesterUserId, updatedAt])
+  @@index([requesterEmail, updatedAt])
+  @@index([status, lastMessageAt])
+  @@index([assignedAdminEmail, status, lastMessageAt])
+  @@index([category, createdAt])
+}
+
+model SupportMessage {
+  id                String    @id @default(uuid())
+  ticketId          String
+  ticket            SupportTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  authorUserId      String?
+  authorUser        User?     @relation("SupportMessageAuthor", fields: [authorUserId], references: [id], onDelete: SetNull)
+  senderType        String
+  senderName        String?
+  senderEmail       String?
+  body              String    @db.Text
+  isInternal        Boolean   @default(false)
+  idempotencyKey    String?
+  createdAt         DateTime  @default(now())
+
+  @@unique([ticketId, idempotencyKey])
+  @@index([ticketId, createdAt])
+  @@index([authorUserId, createdAt])
+}
+
+model SupportGuestToken {
+  id          String        @id @default(uuid())
+  ticketId    String
+  ticket      SupportTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  purpose     String
+  tokenHash   String        @unique
+  expiresAt   DateTime
+  consumedAt  DateTime?
+  revokedAt   DateTime?
+  createdAt   DateTime      @default(now())
+
+  @@index([ticketId, purpose, expiresAt])
+  @@index([expiresAt])
+}
+
+model SupportEmailOutbox {
+  id                String        @id @default(uuid())
+  ticketId          String?
+  ticket            SupportTicket? @relation(fields: [ticketId], references: [id], onDelete: SetNull)
+  eventType         String
+  idempotencyKey    String        @unique
+  payloadEncrypted  String        @db.Text
+  attempts          Int           @default(0)
+  availableAt       DateTime      @default(now())
+  lockedAt          DateTime?
+  sentAt            DateTime?
+  failedAt          DateTime?
+  lastError         String?       @db.Text
+  createdAt         DateTime      @default(now())
+
+  @@index([sentAt, failedAt, availableAt])
+  @@index([ticketId, createdAt])
+}
+
+model SupportRateLimit {
+  id          String   @id @default(uuid())
+  keyHash     String
+  windowStart DateTime
+  count       Int      @default(0)
+  expiresAt   DateTime
+  createdAt   DateTime @default(now())
+
+  @@unique([keyHash, windowStart])
+  @@index([expiresAt])
 }
 
 // ==========================================

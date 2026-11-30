@@ -344,6 +344,33 @@ const sendNotificationEmail = async ({ toEmail, subject, title, message, actionU
   }
 };
 
+const escapeEmailHtml = (value) => String(value || "").replace(/[&<>\"']/g, (char) => ({
+  "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;",
+})[char]);
+
+/** Support mail fails loudly so the durable support outbox can retry it. */
+const sendSupportEmail = async ({ toEmail, subject, title, message, actionUrl }) => {
+  const transporter = getTransporter();
+  if (!transporter) throw new Error("Support email is not configured.");
+
+  const safeSubject = escapeEmailHtml(subject);
+  const safeTitle = escapeEmailHtml(title);
+  const safeMessage = escapeEmailHtml(message).replace(/\n/g, "<br>");
+  const safeUrl = escapeEmailHtml(actionUrl);
+  const html = `<!doctype html><html><head><meta charset="utf-8"><title>${safeSubject}</title></head>
+    <body style="font-family:Arial,sans-serif;background:#f4f5f9;padding:32px 16px;color:#263247">
+      <main style="max-width:560px;margin:auto;background:#fff;border:1px solid #e6e9f0;border-radius:14px;padding:28px">
+        <h1 style="font-size:20px;color:#4a3aff">Spoken Odyssey Support</h1>
+        <h2 style="font-size:17px">${safeTitle}</h2>
+        <p style="font-size:14px;line-height:1.6">${safeMessage}</p>
+        ${actionUrl ? `<p><a href="${safeUrl}" style="display:inline-block;background:#4a3aff;color:white;padding:12px 18px;border-radius:8px;text-decoration:none">Open support request</a></p>` : ""}
+        <p style="font-size:12px;color:#748096">If you did not expect this email, you can ignore it.</p>
+      </main>
+    </body></html>`;
+  const text = `${title}\n\n${message}${actionUrl ? `\n\nOpen support request: ${actionUrl}` : ""}`;
+  return transporter.sendMail({ from: getFromHeader(), to: toEmail, subject, text, html });
+};
+
 /**
  * Send New Device Login Alert Email via Brevo SMTP
  */
@@ -427,5 +454,6 @@ module.exports = {
   sendVerificationEmail,
   sendFamilyInvitationEmail,
   sendNotificationEmail,
+  sendSupportEmail,
   sendNewLoginNotificationEmail,
 };
