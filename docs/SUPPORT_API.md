@@ -19,6 +19,7 @@ All require `Authorization: Bearer <user-token>`.
 | --- | --- | --- |
 | `POST` | `/api/support/requests` | Create a request |
 | `GET` | `/api/support/requests?page=1&limit=20` | List only the signed-in user’s requests |
+| `GET` | `/api/support/requests/by-number/:ticketNumber` | Read one owned request by its reference (used by support notification links) |
 | `GET` | `/api/support/requests/:ticketId` | Read one owned request and public messages |
 | `POST` | `/api/support/requests/:ticketId/messages` | Reply to an owned request |
 
@@ -50,6 +51,7 @@ These are mounted under `/api/admin` after the existing admin authentication mid
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/api/admin/support/summary` | Queue counts for new, needs attention, waiting for user, unassigned, and failed email delivery |
+| `GET` | `/api/admin/support/email-outbox/failed?page=1&limit=25` | Paginated failed email jobs safe to inspect and retry |
 | `POST` | `/api/admin/support/email-outbox/:outboxId/retry` | Requeue a permanently failed email after its cause is fixed |
 | `GET` | `/api/admin/support/tickets` | Paginated queue; filters: `status`, `priority`, `category`, `search`, `assigned=me|unassigned` |
 | `GET` | `/api/admin/support/tickets/:ticketId` | Read ticket including internal notes |
@@ -63,6 +65,10 @@ Statuses: `OPEN`, `WAITING_FOR_USER`, `WAITING_FOR_SUPPORT`, `SOLVED`, `CLOSED`.
 ## Email delivery and rate limiting
 
 Email events are written to the database outbox in the same transaction as the ticket/message, then sent by the backend worker. Failures retry with backoff up to 10 attempts; messages remain available in the app even if email delivery is delayed. `SUPPORT_EMAIL` receives new-request notices and falls back to `ADMIN_EMAIL`.
+
+The admin failed-delivery list includes a sanitized SMTP error code and response code when available. It never stores the SMTP response text or credentials. A job showing `sent` means the SMTP provider accepted the message; it does not guarantee delivery to the recipient's inbox.
+
+Socket.IO connections require the same bearer token used by the API, passed as `auth: { token }` in the Socket.IO handshake. The backend places a connection in the verified user's notification room; clients cannot choose another user's room ID.
 
 Guest submissions/access links use database-backed, HMAC-keyed rate counters. Current limits are 5 guest submissions per email per hour, 5 access-link requests per email per hour, and 40 replies per account or ticket per hour, with additional IP limits.
 

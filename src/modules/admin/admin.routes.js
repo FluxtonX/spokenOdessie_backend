@@ -3,6 +3,7 @@ const adminOnly = require("../../middlewares/adminOnly.middleware");
 const { rateLimiters } = require("../../middlewares/rateLimit.middleware");
 const controller = require("./admin.controller");
 const supportController = require("../support/support.controller");
+const newsletterAdminController = require("../newsletter/newsletter.admin.controller");
 
 const router = express.Router();
 
@@ -21,7 +22,9 @@ router.patch("/content/:id/status", controller.updateContentStatus);
 router.patch("/users/:id/status", controller.updateUserStatus);
 router.patch("/families/:familyId/invitations/:invitationId", controller.updateFamilyInvitation);
 router.get("/activity", controller.getAdminActivity);
+router.get("/newsletter/subscribers", newsletterAdminController.listAdminSubscribers);
 router.get("/support/summary", supportController.getAdminQueueSummary);
+router.get("/support/email-outbox/failed", supportController.listFailedSupportEmails);
 router.post("/support/email-outbox/:outboxId/retry", supportController.retryFailedSupportEmail);
 router.get("/support/tickets", supportController.listAdminTickets);
 router.get("/support/tickets/:ticketId", supportController.getAdminTicket);

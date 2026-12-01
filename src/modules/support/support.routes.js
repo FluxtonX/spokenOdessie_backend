@@ -14,6 +14,7 @@ router.delete("/guest/requests/:ticketNumber/access", controller.guestSession, c
 router.use(protect);
 router.post("/requests", controller.userWriteLimit, controller.createAuthenticatedTicket);
 router.get("/requests", controller.listUserTickets);
+router.get("/requests/by-number/:ticketNumber", controller.getUserTicketByNumber);
 router.get("/requests/:ticketId", controller.getUserTicket);
 router.post("/requests/:ticketId/messages", controller.userWriteLimit, controller.addUserMessage);
 

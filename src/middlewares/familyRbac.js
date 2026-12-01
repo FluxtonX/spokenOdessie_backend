@@ -1,4 +1,5 @@
 const prisma = require("../config/prisma");
+const { resolveMemoryAccess } = require("../services/memoryAccess.service");
 
 /**
  * Centralized server-side RBAC middleware for Family Spaces / Circles.
@@ -94,59 +95,21 @@ const requireMemoryAccess = async (req, res, next) => {
       });
     }
 
-    const memory = await prisma.memory.findUnique({
-      where: { id: memoryId },
-      include: {
-        familyLinks: true,
-      },
-    });
-
-    if (!memory) {
+    const access = await resolveMemoryAccess({ memoryId, userId });
+    if (!access.exists) {
       return res.status(404).json({
         success: false,
         message: "Memory not found.",
       });
     }
-
-    // Original owner always has access
-    if (memory.ownerId === userId) {
-      req.memory = memory;
-      return next();
-    }
-
-    // Public privacy level is accessible
-    if (memory.privacy === "Public") {
-      req.memory = memory;
-      return next();
-    }
-
-    // Check if user is tagged
-    if (memory.taggedUserIds?.includes(userId)) {
-      req.memory = memory;
-      return next();
-    }
-
-    // Check if memory is linked to any Family Circle where user is an active member
-    if (memory.familyLinks && memory.familyLinks.length > 0) {
-      const circleIds = memory.familyLinks.map((link) => link.familyCircleId);
-      const activeMembership = await prisma.familyMember.findFirst({
-        where: {
-          familyCircleId: { in: circleIds },
-          userId,
-          status: "ACTIVE",
-        },
+    if (!access.allowed) {
+      return res.status(403).json({
+        success: false,
+        message: "Access denied to this memory.",
       });
-
-      if (activeMembership) {
-        req.memory = memory;
-        return next();
-      }
     }
-
-    return res.status(403).json({
-      success: false,
-      message: "Access denied to this memory.",
-    });
+    req.memory = access.memory;
+    return next();
   } catch (error) {
     console.error("Memory access check error:", error);
     return res.status(500).json({

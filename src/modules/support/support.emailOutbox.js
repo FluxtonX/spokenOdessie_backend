@@ -3,6 +3,12 @@ const { decryptEmailPayload, encryptEmailPayload } = require("./support.security
 const MAX_ATTEMPTS = 10;
 const MAX_RETRY_DELAY_MS = 60 * 60 * 1000;
 
+function safeDeliveryError(error) {
+  const code = typeof error?.code === "string" && /^[A-Z0-9_]{2,24}$/.test(error.code) ? error.code : "DELIVERY_ERROR";
+  const responseCode = Number.isInteger(Number(error?.responseCode)) ? Number(error.responseCode) : null;
+  return `Support email delivery failed (${code}${responseCode ? `, SMTP ${responseCode}` : ""}).`;
+}
+
 async function enqueueSupportEmail(tx, { ticketId, eventType, idempotencyKey, payload }) {
   return tx.supportEmailOutbox.create({
     data: {
@@ -56,7 +62,7 @@ async function deliverClaimedEmail(prisma, job, sendEmail, now = new Date()) {
         lockedAt: null,
         failedAt: permanentlyFailed ? now : null,
         availableAt: permanentlyFailed ? job.availableAt : new Date(now.getTime() + retryDelay),
-        lastError: permanentlyFailed ? "Support email delivery failed after the retry limit." : "Support email delivery failed; retry scheduled.",
+        lastError: `${safeDeliveryError(error)} ${permanentlyFailed ? "Retry limit reached." : "Retry scheduled."}`,
       },
     });
     return { id: job.id, sent: false, permanentlyFailed };
@@ -101,6 +107,7 @@ function startSupportEmailWorker({ intervalMs = 2500, logger = console, ...depen
 
 module.exports = {
   MAX_ATTEMPTS,
+  safeDeliveryError,
   enqueueSupportEmail,
   claimBatch,
   deliverClaimedEmail,
