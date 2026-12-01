@@ -3,6 +3,29 @@ const { sendNotificationToUser } = require("../../socket");
 const { shouldCreateNotification, getUserNotificationPreferences } = require("../../services/notificationPreferences.service");
 const { sendWebPushNotification } = require("../../services/pushNotification.service");
 
+/** Deliver an already-persisted notification to connected clients and devices. */
+async function dispatchNotification(notification) {
+  if (!notification?.userId) return;
+
+  try {
+    sendNotificationToUser(notification.userId, notification);
+  } catch (error) {
+    console.warn("Could not push socket notification:", error.message);
+  }
+
+  try {
+    await sendWebPushNotification({
+      userId: notification.userId,
+      title: notification.title,
+      body: notification.message,
+      actionUrl: notification.actionUrl,
+      metadata: notification.metadata,
+    });
+  } catch (error) {
+    console.warn("Web Push notification dispatch warning:", error.message);
+  }
+}
+
 /**
  * Create a notification for a user
  */
@@ -25,23 +48,9 @@ async function createNotification({ userId, type, title, message, metadata, acti
       }
     });
 
-    // Instantly push over WebSocket to recipient's connected sockets
-    try {
-      sendNotificationToUser(userId, notification);
-    } catch (wsErr) {
-      console.warn("Could not push socket notification:", wsErr.message);
-    }
-
-    // Asynchronously dispatch real-time Web Push notification to user devices
-    try {
-      sendWebPushNotification({
-        userId,
-        title,
-        body: message,
-        actionUrl,
-        metadata,
-      }).catch((pErr) => console.warn("Background Web Push dispatch warning:", pErr.message));
-    } catch (_) {}
+    dispatchNotification(notification).catch((error) => {
+      console.warn("Background notification dispatch warning:", error.message);
+    });
 
     return notification;
   } catch (error) {
@@ -225,6 +234,7 @@ async function getConnectedUserIds(userId) {
 
 module.exports = {
   createNotification,
+  dispatchNotification,
   getUserNotifications,
   markNotificationAsRead,
   markAllAsRead,

@@ -99,6 +99,70 @@ test("user ticket lookup is scoped to the authenticated account", async () => {
   assert.deepEqual(query.include.messages.where, { isInternal: false });
 });
 
+test("user ticket lookup by reference is scoped to the authenticated account", async () => {
+  let query;
+  const prisma = { supportTicket: { findFirst: async (value) => { query = value; return null; } } };
+  await service.getUserTicketByNumber({ userId: "user-a", ticketNumber: "SO-20261130-0123456789ABCDEF" }, { prisma });
+  assert.deepEqual(query.where, { ticketNumber: "SO-20261130-0123456789ABCDEF", requesterUserId: "user-a" });
+  assert.deepEqual(query.include.messages.where, { isInternal: false });
+});
+
+test("opening an admin request marks it read without overriding a newer requester reply", async () => {
+  const lastMessageAt = new Date("2026-11-30T12:00:00.000Z");
+  let updateQuery;
+  const ticket = { id: "ticket-admin", ticketNumber: "SO-20261130-0123456789ABCDEF", adminUnread: true, lastMessageAt, messages: [] };
+  const prisma = {
+    $transaction: async (callback) => callback({
+      supportTicket: {
+        findFirst: async () => ticket,
+        updateMany: async (query) => { updateQuery = query; return { count: 1 }; },
+      },
+    }),
+  };
+  const result = await service.getAdminTicket("ticket-admin", { prisma });
+  assert.equal(updateQuery.where.lastMessageAt, lastMessageAt);
+  assert.equal(updateQuery.data.adminUnread, false);
+  assert.equal(result.adminUnread, false);
+});
+
+test("admin inbox summary exposes read and response totals without workflow status labels", async () => {
+  const whereQueries = [];
+  const prisma = {
+    supportTicket: { count: async ({ where }) => { whereQueries.push(where); return 3; } },
+    supportEmailOutbox: { count: async () => 0 },
+  };
+  const result = await service.getAdminQueueSummary({ prisma });
+  assert.deepEqual(result, { unread: 3, read: 3, unresponded: 3, responded: 3, failedEmails: 0 });
+  assert.ok(whereQueries.some((where) => where.adminUnread === true));
+  assert.ok(whereQueries.some((where) => where.adminUnread === false));
+  assert.ok(whereQueries.some((where) => where.adminNeedsReply === true));
+  assert.ok(whereQueries.some((where) => where.adminNeedsReply === false));
+  assert.ok(whereQueries.every((where) => where.status.not === "PENDING_EMAIL_VERIFICATION"));
+});
+
+test("a requester reply becomes unread and marks support as needing a reply", async () => {
+  const ticket = { id: "ticket-reply", status: "WAITING_FOR_USER", ticketNumber: "SO-20261130-12345678" };
+  let ticketUpdate;
+  const tx = {
+    supportTicket: {
+      findUnique: async () => ticket,
+      update: async ({ data }) => { ticketUpdate = data; return { ...ticket, ...data }; },
+    },
+    supportMessage: { create: async ({ data }) => ({ id: "requester-message", ...data }) },
+  };
+  const prisma = {
+    supportMessage: { findUnique: async () => null },
+    $transaction: async (callback) => callback(tx),
+  };
+  await service.addRequesterMessage({
+    ticket, senderType: "REQUESTER", userId: "user-1", email: "user@example.com",
+    body: "I tried that and still need help.", idempotencyKey: "requester-reply-0001",
+  }, { prisma, now: new Date("2026-11-30T12:01:00.000Z") });
+  assert.equal(ticketUpdate.status, "OPEN");
+  assert.equal(ticketUpdate.adminUnread, true);
+  assert.equal(ticketUpdate.adminNeedsReply, true);
+});
+
 test("requester responses hide internal ticket fields and simplify admin-only statuses", async () => {
   const prisma = { supportTicket: { findFirst: async () => ({
     id: "ticket-owned", ticketNumber: "SO-20261130-0123456789ABCDEF", category: "OTHER",
@@ -137,10 +201,11 @@ test("authenticated requests use canonical account email and return no private m
 
 test("admin internal notes are stored privately and do not notify the requester", async () => {
   let messageData;
+  let ticketUpdate;
   let notificationCalled = false;
-  const ticket = { id: "ticket-3", ticketNumber: "SO-20261130-12345678", status: "OPEN", firstResponseAt: null, requesterUserId: "user-1", requesterEmail: "user@example.com" };
+  const ticket = { id: "ticket-3", ticketNumber: "SO-20261130-12345678", status: "OPEN", firstResponseAt: null, adminNeedsReply: true, requesterUserId: "user-1", requesterEmail: "user@example.com" };
   const tx = {
-    supportTicket: { findFirst: async () => ticket, update: async ({ data }) => ({ ...ticket, ...data }) },
+    supportTicket: { findFirst: async () => ticket, update: async ({ data }) => { ticketUpdate = data; return { ...ticket, ...data }; } },
     supportMessage: { create: async ({ data }) => { messageData = data; return { id: "message-1", ...data }; } },
     securityAuditLog: { create: async () => ({}) },
     notification: { create: async () => { notificationCalled = true; } },
@@ -150,23 +215,29 @@ test("admin internal notes are stored privately and do not notify the requester"
   await service.addAdminMessage({ ticket, adminEmail: "admin@example.com", body: "Checking this privately.", isInternal: true, idempotencyKey: "internal-note-0001" }, { prisma });
   assert.equal(messageData.isInternal, true);
   assert.equal(messageData.senderType, "ADMIN");
+  assert.equal(ticketUpdate.adminNeedsReply, true);
   assert.equal(notificationCalled, false);
 });
 
 test("public admin replies notify the account and queue an encrypted email", async () => {
   const notificationRows = [];
   const outboxRows = [];
-  const ticket = { id: "ticket-4", ticketNumber: "SO-20261130-87654321", status: "OPEN", firstResponseAt: null, requesterUserId: "user-2", requesterEmail: "user@example.com" };
+  const deliveredNotifications = [];
+  let ticketUpdate;
+  const ticket = { id: "ticket-4", ticketNumber: "SO-20261130-87654321", status: "OPEN", firstResponseAt: null, adminNeedsReply: true, requesterUserId: "user-2", requesterEmail: "user@example.com" };
   const tx = {
-    supportTicket: { findFirst: async () => ticket, update: async ({ data }) => ({ ...ticket, ...data }) },
+    supportTicket: { findFirst: async () => ticket, update: async ({ data }) => { ticketUpdate = data; return { ...ticket, ...data }; } },
     supportMessage: { create: async ({ data }) => ({ id: "message-public-1", ...data }) },
     securityAuditLog: { create: async () => ({}) },
-    notification: { create: async ({ data }) => { notificationRows.push(data); } },
+    notification: { create: async ({ data }) => { notificationRows.push(data); return { id: "notification-1", ...data }; } },
     supportEmailOutbox: { create: async ({ data }) => { outboxRows.push(data); } },
   };
   const prisma = { supportMessage: { findUnique: async () => null }, $transaction: async (callback) => callback(tx) };
-  await service.addAdminMessage({ ticket, adminEmail: "admin@example.com", body: "We fixed the sign-in issue.", isInternal: false, idempotencyKey: "public-reply-0001" }, { prisma });
+  await service.addAdminMessage({ ticket, adminEmail: "admin@example.com", body: "We fixed the sign-in issue.", isInternal: false, idempotencyKey: "public-reply-0001" }, { prisma, dispatchNotification: async (notification) => deliveredNotifications.push(notification) });
   assert.equal(notificationRows.length, 1);
+  assert.equal(ticketUpdate.adminNeedsReply, false);
+  assert.equal(deliveredNotifications.length, 1);
+  assert.equal(notificationRows[0].actionUrl, "/support?ticket=SO-20261130-87654321");
   assert.equal(outboxRows.length, 1);
   assert.equal(outboxRows[0].eventType, "SUPPORT_USER_REPLY");
   assert.equal(outboxRows[0].payloadEncrypted.includes("We fixed the sign-in issue."), false);
@@ -179,7 +250,7 @@ test("support email delivery failures are retried and eventually dead-lettered",
   const failed = await outbox.deliverClaimedEmail(prisma, job, async () => { throw new Error("SMTP unavailable"); }, new Date("2026-11-30T12:00:01.000Z"));
   assert.equal(failed.sent, false);
   assert.equal(failed.permanentlyFailed, false);
-  assert.match(updates[0].lastError, /retry scheduled/);
+  assert.match(updates[0].lastError, /retry scheduled/i);
   assert.ok(updates[0].availableAt > new Date("2026-11-30T12:00:01.000Z"));
 
   updates.length = 0;
@@ -195,4 +266,27 @@ test("support rate limits persist only an HMAC of the limiter key", async () => 
   assert.equal(result.allowed, false);
   assert.equal(saved.create.keyHash.includes("guest@example.com"), false);
   assert.equal(saved.create.count, 1);
+});
+
+test("admin failed-email queue is paginated and returns no encrypted email payload", async () => {
+  let query;
+  const failedJob = {
+    id: "outbox-1", ticketId: "ticket-1", eventType: "SUPPORT_GUEST_VERIFICATION",
+    attempts: 10, failedAt: new Date("2026-11-30T12:00:00.000Z"),
+    lastError: "Support email delivery failed after the retry limit.",
+    createdAt: new Date("2026-11-30T11:00:00.000Z"),
+    ticket: { ticketNumber: "SO-20261130-0123456789ABCDEF", subject: "Cannot sign in" },
+  };
+  const prisma = {
+    supportEmailOutbox: {
+      count: async ({ where }) => { assert.deepEqual(where, { failedAt: { not: null }, sentAt: null }); return 26; },
+      findMany: async (value) => { query = value; return [failedJob]; },
+    },
+  };
+  const result = await service.listFailedSupportEmails({ page: 2, limit: 10 }, { prisma });
+  assert.equal(query.skip, 10);
+  assert.equal(query.take, 10);
+  assert.equal(result.pagination.totalPages, 3);
+  assert.equal(result.data[0].id, "outbox-1");
+  assert.equal(result.data[0].payloadEncrypted, undefined);
 });

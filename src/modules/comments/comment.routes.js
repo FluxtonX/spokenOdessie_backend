@@ -1,5 +1,6 @@
 const express = require("express");
 const { protect, requirePostingAccess } = require("../../middlewares/auth.middleware");
+const { requireMemoryAccess } = require("../../middlewares/familyRbac");
 const prisma = require("../../config/prisma");
 const controller = require("./comment.controller");
 
@@ -13,8 +14,8 @@ router.use(async (req, res, next) => {
   } catch (error) { return next(error); }
 });
 
-router.get("/", protect, controller.getComments);
-router.post("/", protect, requirePostingAccess, controller.createComment);
+router.get("/", protect, requireMemoryAccess, controller.getComments);
+router.post("/", protect, requireMemoryAccess, requirePostingAccess, controller.createComment);
 router.post("/:commentId/react", protect, controller.reactToComment);
 
 module.exports = router;
