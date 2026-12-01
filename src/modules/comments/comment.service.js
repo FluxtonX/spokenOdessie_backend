@@ -1,6 +1,7 @@
 const prisma = require("../../config/prisma");
 const { sendMemoryEvent } = require("../../socket");
 const { getSignedFileUrl } = require("../../services/s3.service");
+const { canUserAccessMemory } = require("../../services/memoryAccess.service");
 
 const getCommentsForMemory = async ({ currentUser, memoryId }) => {
   const comments = await prisma.comment.findMany({
@@ -245,6 +246,13 @@ const reactToComment = async ({ user, commentId, type }) => {
   if (!comment) {
     const error = new Error("Comment not found");
     error.statusCode = 404;
+    throw error;
+  }
+
+  const canViewMemory = await canUserAccessMemory({ memoryId: comment.memoryId, userId: user.id });
+  if (!canViewMemory) {
+    const error = new Error("Access denied to this memory.");
+    error.statusCode = 403;
     throw error;
   }
 

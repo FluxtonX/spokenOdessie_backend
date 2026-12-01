@@ -755,6 +755,8 @@ model SupportTicket {
   status                String               @default("OPEN")
   priority              String               @default("NORMAL")
   assignedAdminEmail    String?
+  adminUnread           Boolean              @default(true)
+  adminNeedsReply       Boolean              @default(true)
   firstResponseAt       DateTime?
   lastMessageAt         DateTime             @default(now())
   solvedAt              DateTime?
@@ -771,6 +773,8 @@ model SupportTicket {
   @@index([requesterEmail, updatedAt])
   @@index([status, lastMessageAt])
   @@index([assignedAdminEmail, status, lastMessageAt])
+  @@index([adminUnread, lastMessageAt])
+  @@index([adminNeedsReply, lastMessageAt])
   @@index([category, createdAt])
 }
 

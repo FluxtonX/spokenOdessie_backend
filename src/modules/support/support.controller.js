@@ -169,6 +169,18 @@ async function getUserTicket(req, res, next) {
   } catch (error) { return next(error); }
 }
 
+async function getUserTicketByNumber(req, res, next) {
+  try {
+    const ticketNumber = String(req.params.ticketNumber || "").trim().toUpperCase();
+    if (!/^SO-\d{8}-[A-F0-9]{16}$/.test(ticketNumber)) {
+      return res.status(404).json({ success: false, message: "Support request not found." });
+    }
+    const ticket = await service.getUserTicketByNumber({ userId: req.user.id, ticketNumber });
+    if (!ticket) return res.status(404).json({ success: false, message: "Support request not found." });
+    return res.json({ success: true, data: ticket });
+  } catch (error) { return next(error); }
+}
+
 async function getGuestTicket(req, res, next) {
   try {
     const ticket = await service.getGuestTicket({ ticketNumber: req.guestSupport.ticketNumber, ticketId: req.guestSupport.ticketId });
@@ -213,11 +225,15 @@ async function listAdminTickets(req, res, next) {
     const priority = req.query.priority ? String(req.query.priority).toUpperCase() : undefined;
     const category = req.query.category ? String(req.query.category).toUpperCase() : undefined;
     const search = String(req.query.search || "").trim().slice(0, 120);
+    const read = req.query.read ? String(req.query.read).toLowerCase() : undefined;
+    const response = req.query.response ? String(req.query.response).toLowerCase() : undefined;
     if (status && !service.STATUSES.has(status)) return res.status(400).json({ success: false, message: "Choose a valid support status." });
     if (priority && !service.PRIORITIES.has(priority)) return res.status(400).json({ success: false, message: "Choose a valid support priority." });
     if (category && !service.CATEGORIES.has(category)) return res.status(400).json({ success: false, message: "Choose a valid support topic." });
+    if (read && !["read", "unread"].includes(read)) return res.status(400).json({ success: false, message: "Choose read or unread requests." });
+    if (response && !["responded", "unresponded"].includes(response)) return res.status(400).json({ success: false, message: "Choose responded or unresponded requests." });
     const assigned = req.query.assigned === "unassigned" ? "unassigned" : req.query.assigned === "me" ? normalizeEmail(req.admin.email) : undefined;
-    const result = await service.listAdminTickets({ page, limit, status, priority, category, search, assigned });
+    const result = await service.listAdminTickets({ page, limit, status, priority, category, search, assigned, read, response });
     return res.json({ success: true, ...result });
   } catch (error) { return next(error); }
 }
@@ -234,6 +250,15 @@ async function retryFailedSupportEmail(req, res, next) {
     const result = await service.retryFailedSupportEmail({ outboxId: req.params.outboxId, adminEmail: req.admin.email, ipAddress: req.ip });
     if (!result) return res.status(404).json({ success: false, message: "Failed support email was not found." });
     return res.json({ success: true, data: { id: result.id, status: "QUEUED" } });
+  } catch (error) { return next(error); }
+}
+
+async function listFailedSupportEmails(req, res, next) {
+  try {
+    const page = positiveInt(req.query.page, 1, 1000000);
+    const limit = positiveInt(req.query.limit, 25, 100);
+    const result = await service.listFailedSupportEmails({ page, limit });
+    return res.json({ success: true, ...result });
   } catch (error) { return next(error); }
 }
 
@@ -285,11 +310,13 @@ module.exports = {
   requestGuestAccess,
   listUserTickets,
   getUserTicket,
+  getUserTicketByNumber,
   getGuestTicket,
   addUserMessage,
   addGuestMessage,
   listAdminTickets,
   getAdminQueueSummary,
+  listFailedSupportEmails,
   retryFailedSupportEmail,
   getAdminTicket,
   addAdminMessage,

@@ -1,6 +1,4 @@
 node_modules/
-.env
-.env.*
 .local-mongo-data/
 .local-mongo-log/
 *.log
@@ -9,3 +7,4 @@ node_modules/
 
 database-backup/
 *.dump
+config.bat

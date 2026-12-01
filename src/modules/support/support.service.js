@@ -30,6 +30,12 @@ function guestLink(ticketNumber, token) {
   return url.toString();
 }
 
+function requesterSupportLink(ticketNumber) {
+  const url = new URL("/support", supportBaseUrl());
+  url.searchParams.set("ticket", ticketNumber);
+  return url.toString();
+}
+
 function adminLink(ticketNumber) {
   const base = String(process.env.ADMIN_DASHBOARD_URL || "https://spoken-odyssey-dashboard.vercel.app").split(",")[0].trim();
   const url = new URL("/", base);
@@ -220,6 +226,13 @@ async function exchangeGuestLink(token, dependencies = {}) {
     if (updatedToken.count !== 1) return null;
 
     let ticket = guestToken.ticket;
+    // A valid access link can outlive a support workflow change. If the ticket
+    // belongs to an account, require account authentication instead of opening
+    // the guest inbox for that ticket.
+    if (ticket.requesterUserId) {
+      return { ticketNumber: ticket.ticketNumber, requiresLogin: true };
+    }
+
     if (guestToken.purpose === "EMAIL_VERIFICATION") {
       const verified = await tx.supportTicket.updateMany({
         where: { id: ticket.id, status: "PENDING_EMAIL_VERIFICATION", guestEmailVerifiedAt: null },
@@ -284,6 +297,15 @@ async function getUserTicket({ userId, ticketId }, dependencies = {}) {
   return requesterTicketView(ticket);
 }
 
+async function getUserTicketByNumber({ userId, ticketNumber }, dependencies = {}) {
+  const prisma = database(dependencies);
+  const ticket = await prisma.supportTicket.findFirst({
+    where: { ticketNumber, requesterUserId: userId },
+    include: { messages: { where: { isInternal: false }, orderBy: { createdAt: "asc" }, select: { id: true, senderType: true, senderName: true, body: true, createdAt: true } } },
+  });
+  return requesterTicketView(ticket);
+}
+
 async function getGuestTicket({ ticketNumber, ticketId }, dependencies = {}) {
   const prisma = database(dependencies);
   const ticket = await prisma.supportTicket.findFirst({
@@ -305,7 +327,7 @@ async function addRequesterMessage({ ticket, senderType, userId = null, name = n
       const message = await tx.supportMessage.create({
         data: { ticketId: current.id, ...messageCreateData({ senderType, senderName: name, senderEmail: email, authorUserId: userId, body: body.trim(), idempotencyKey }) },
       });
-      await tx.supportTicket.update({ where: { id: current.id }, data: { status: "OPEN", solvedAt: null, lastMessageAt: now } });
+      await tx.supportTicket.update({ where: { id: current.id }, data: { status: "OPEN", solvedAt: null, lastMessageAt: now, adminUnread: true, adminNeedsReply: true } });
       await enqueueAdminNotice(tx, { ...current, lastMessageAt: now }, "SUPPORT_REQUESTER_REPLY", `A requester replied to support request ${current.ticketNumber}.`);
       return message;
     });
@@ -320,9 +342,11 @@ async function addRequesterMessage({ ticket, senderType, userId = null, name = n
 
 async function listAdminTickets(filters, dependencies = {}) {
   const prisma = database(dependencies);
-  const { page = 1, limit = 25, status, priority, category, search, assigned } = filters;
+  const { page = 1, limit = 25, status, priority, category, search, assigned, read, response } = filters;
   const where = {
     status: { not: "PENDING_EMAIL_VERIFICATION", ...(status ? { equals: status } : {}) },
+    ...(read === "unread" ? { adminUnread: true } : read === "read" ? { adminUnread: false } : {}),
+    ...(response === "unresponded" ? { adminNeedsReply: true } : response === "responded" ? { adminNeedsReply: false } : {}),
     ...(priority ? { priority } : {}),
     ...(category ? { category } : {}),
     ...(assigned === "unassigned" ? { assignedAdminEmail: null } : assigned ? { assignedAdminEmail: assigned } : {}),
@@ -340,7 +364,7 @@ async function listAdminTickets(filters, dependencies = {}) {
       select: {
         id: true, ticketNumber: true, requesterEmail: true, requesterName: true,
         category: true, subject: true, status: true, priority: true,
-        assignedAdminEmail: true, firstResponseAt: true, createdAt: true,
+        assignedAdminEmail: true, adminUnread: true, adminNeedsReply: true, firstResponseAt: true, createdAt: true,
         updatedAt: true, lastMessageAt: true,
         _count: { select: { messages: true } },
       },
@@ -351,20 +375,20 @@ async function listAdminTickets(filters, dependencies = {}) {
 
 async function getAdminQueueSummary(dependencies = {}) {
   const prisma = database(dependencies);
-  const active = { notIn: ["PENDING_EMAIL_VERIFICATION", "SOLVED", "CLOSED"] };
-  const [newCount, needsAttention, waitingForUser, unassigned, failedEmails] = await Promise.all([
-    prisma.supportTicket.count({ where: { status: "OPEN", firstResponseAt: null } }),
-    prisma.supportTicket.count({ where: { status: { in: ["OPEN", "WAITING_FOR_SUPPORT"] } } }),
-    prisma.supportTicket.count({ where: { status: "WAITING_FOR_USER" } }),
-    prisma.supportTicket.count({ where: { status: { in: ["OPEN", "WAITING_FOR_SUPPORT"] }, assignedAdminEmail: null } }),
+  const visible = { status: { not: "PENDING_EMAIL_VERIFICATION" } };
+  const [unread, read, unresponded, responded, failedEmails] = await Promise.all([
+    prisma.supportTicket.count({ where: { ...visible, adminUnread: true } }),
+    prisma.supportTicket.count({ where: { ...visible, adminUnread: false } }),
+    prisma.supportTicket.count({ where: { ...visible, adminNeedsReply: true } }),
+    prisma.supportTicket.count({ where: { ...visible, adminNeedsReply: false } }),
     prisma.supportEmailOutbox.count({ where: { failedAt: { not: null }, sentAt: null } }),
   ]);
-  return { new: newCount, needsAttention, waitingForUser, unassigned, failedEmails };
+  return { unread, read, unresponded, responded, failedEmails };
 }
 
 async function retryFailedSupportEmail({ outboxId, adminEmail, ipAddress }, dependencies = {}) {
   const prisma = database(dependencies);
-  return prisma.$transaction(async (tx) => {
+  const result = await prisma.$transaction(async (tx) => {
     const job = await tx.supportEmailOutbox.findFirst({ where: { id: outboxId, sentAt: null, failedAt: { not: null } } });
     if (!job) return null;
     const updated = await tx.supportEmailOutbox.update({ where: { id: job.id }, data: {
@@ -378,16 +402,45 @@ async function retryFailedSupportEmail({ outboxId, adminEmail, ipAddress }, depe
   });
 }
 
+async function listFailedSupportEmails({ page = 1, limit = 25 } = {}, dependencies = {}) {
+  const prisma = database(dependencies);
+  const where = { failedAt: { not: null }, sentAt: null };
+  const [total, jobs] = await Promise.all([
+    prisma.supportEmailOutbox.count({ where }),
+    prisma.supportEmailOutbox.findMany({
+      where,
+      orderBy: [{ failedAt: "desc" }, { id: "desc" }],
+      skip: (page - 1) * limit,
+      take: limit,
+      select: {
+        id: true, ticketId: true, eventType: true, attempts: true,
+        failedAt: true, lastError: true, createdAt: true,
+        ticket: { select: { ticketNumber: true, subject: true } },
+      },
+    }),
+  ]);
+  return { data: jobs, pagination: { page, limit, total, totalPages: Math.ceil(total / limit) } };
+}
+
 async function getAdminTicket(ticketId, dependencies = {}) {
   const prisma = database(dependencies);
-  return prisma.supportTicket.findFirst({
-    where: { id: ticketId, status: { not: "PENDING_EMAIL_VERIFICATION" } },
-    select: {
-      id: true, ticketNumber: true, requesterUserId: true, requesterEmail: true, requesterName: true,
-      category: true, subject: true, status: true, priority: true, assignedAdminEmail: true,
-      firstResponseAt: true, lastMessageAt: true, solvedAt: true, closedAt: true, createdAt: true, updatedAt: true,
-      messages: { orderBy: { createdAt: "asc" }, select: { id: true, senderType: true, senderName: true, senderEmail: true, body: true, isInternal: true, createdAt: true } },
-    },
+  return prisma.$transaction(async (tx) => {
+    const where = { id: ticketId, status: { not: "PENDING_EMAIL_VERIFICATION" } };
+    const ticket = await tx.supportTicket.findFirst({
+      where,
+      select: {
+        id: true, ticketNumber: true, requesterUserId: true, requesterEmail: true, requesterName: true,
+        category: true, subject: true, status: true, priority: true, assignedAdminEmail: true, adminUnread: true, adminNeedsReply: true,
+        firstResponseAt: true, lastMessageAt: true, solvedAt: true, closedAt: true, createdAt: true, updatedAt: true,
+        messages: { orderBy: { createdAt: "asc" }, select: { id: true, senderType: true, senderName: true, senderEmail: true, body: true, isInternal: true, createdAt: true } },
+      },
+    });
+    if (!ticket) return null;
+    const markedRead = await tx.supportTicket.updateMany({
+      where: { ...where, lastMessageAt: ticket.lastMessageAt },
+      data: { adminUnread: false },
+    });
+    return { ...ticket, adminUnread: markedRead.count === 1 ? false : ticket.adminUnread };
   });
 }
 
@@ -397,7 +450,7 @@ async function addAdminMessage({ ticket, adminEmail, body, isInternal, idempoten
   const existing = await prisma.supportMessage.findUnique({ where: { ticketId_idempotencyKey: { ticketId: ticket.id, idempotencyKey } } });
   if (existing) return { message: existing, duplicate: true };
   try {
-    return await prisma.$transaction(async (tx) => {
+    const result = await prisma.$transaction(async (tx) => {
     const current = await tx.supportTicket.findFirst({ where: { id: ticket.id, status: { not: "PENDING_EMAIL_VERIFICATION" } } });
     if (!current) return null;
     const message = await tx.supportMessage.create({ data: {
@@ -409,6 +462,7 @@ async function addAdminMessage({ ticket, adminEmail, body, isInternal, idempoten
     const updatedTicket = await tx.supportTicket.update({ where: { id: current.id }, data: {
       status: nextStatus,
       firstResponseAt: !isInternal ? (current.firstResponseAt || now) : current.firstResponseAt,
+      adminNeedsReply: isInternal ? current.adminNeedsReply : false,
       solvedAt: nextStatus === "SOLVED" ? current.solvedAt : null,
       lastMessageAt: now,
     } });
@@ -419,12 +473,13 @@ async function addAdminMessage({ ticket, adminEmail, body, isInternal, idempoten
       metadata: { adminEmail, ticketId: current.id, ticketNumber: current.ticketNumber, targetEmail: current.requesterEmail },
     } });
 
+    let notification = null;
     if (!isInternal) {
       if (current.requesterUserId) {
-        await tx.notification.create({ data: {
+        notification = await tx.notification.create({ data: {
           userId: current.requesterUserId, type: "SUPPORT_REPLY", title: "Support replied to your request",
           message: `There is a new reply on request ${current.ticketNumber}.`,
-          actionUrl: `/support/requests/${encodeURIComponent(current.ticketNumber)}`,
+          actionUrl: `/support?ticket=${encodeURIComponent(current.ticketNumber)}`,
           metadata: { ticketNumber: current.ticketNumber },
         } });
         await enqueueSupportEmail(tx, {
@@ -434,15 +489,23 @@ async function addAdminMessage({ ticket, adminEmail, body, isInternal, idempoten
             toEmail: current.requesterEmail, subject: `A reply is waiting for ${current.ticketNumber}`,
             title: "There is an update to your support request",
             message: `The support team replied to request ${current.ticketNumber}. Sign in to Spoken Odyssey to view and reply.`,
-            actionUrl: `${supportBaseUrl()}/support/requests/${encodeURIComponent(current.ticketNumber)}`,
+            actionUrl: requesterSupportLink(current.ticketNumber),
           },
         });
       } else {
         await issueGuestLink(tx, updatedTicket, "ACCESS_LINK", now, "SUPPORT_GUEST_ACCESS_LINK");
       }
     }
-      return { message, duplicate: false };
+      return { message, notification };
     });
+    if (!result) return null;
+    if (result.notification) {
+      const deliverNotification = dependencies.dispatchNotification || require("../notifications/notification.service").dispatchNotification;
+      Promise.resolve(deliverNotification(result.notification)).catch((error) => {
+        console.warn("Support notification dispatch warning:", error.message);
+      });
+    }
+    return { message: result.message, duplicate: false };
   } catch (error) {
     if (error.code === "P2002") {
       const duplicate = await prisma.supportMessage.findUnique({ where: { ticketId_idempotencyKey: { ticketId: ticket.id, idempotencyKey } } });
@@ -472,7 +535,7 @@ async function updateAdminTicket({ ticket, adminEmail, changes, ipAddress }, dep
   }
   if (!Object.keys(data).length) throw Object.assign(new Error("Provide a status, priority, or assignment change."), { statusCode: 400 });
 
-  return prisma.$transaction(async (tx) => {
+  const result = await prisma.$transaction(async (tx) => {
     const current = await tx.supportTicket.findFirst({ where: { id: ticket.id, status: { not: "PENDING_EMAIL_VERIFICATION" } } });
     if (!current) return null;
     const updated = await tx.supportTicket.update({ where: { id: current.id }, data });
@@ -480,13 +543,14 @@ async function updateAdminTicket({ ticket, adminEmail, changes, ipAddress }, dep
       action: "ADMIN_SUPPORT_TICKET_UPDATED", ipAddress: ipAddress || null,
       metadata: { adminEmail, ticketId: current.id, ticketNumber: current.ticketNumber, targetEmail: current.requesterEmail, changes: data },
     } });
+    let notification = null;
     if (changes.status && changes.status !== current.status) {
       const message = `Your support request ${current.ticketNumber} is now ${changes.status.toLowerCase().replace(/_/g, " ")}.`;
       if (current.requesterUserId) {
-        await tx.notification.create({ data: {
+        notification = await tx.notification.create({ data: {
           userId: current.requesterUserId, type: "SUPPORT_STATUS_UPDATED",
           title: "Your support request was updated", message,
-          actionUrl: `/support/requests/${encodeURIComponent(current.ticketNumber)}`,
+          actionUrl: `/support?ticket=${encodeURIComponent(current.ticketNumber)}`,
           metadata: { ticketNumber: current.ticketNumber, status: changes.status },
         } });
         await enqueueSupportEmail(tx, {
@@ -495,15 +559,22 @@ async function updateAdminTicket({ ticket, adminEmail, changes, ipAddress }, dep
           payload: {
             toEmail: current.requesterEmail, subject: `Status update for ${current.ticketNumber}`,
             title: "Your support request was updated", message,
-            actionUrl: `${supportBaseUrl()}/support/requests/${encodeURIComponent(current.ticketNumber)}`,
+            actionUrl: requesterSupportLink(current.ticketNumber),
           },
         });
       } else {
         await issueGuestLink(tx, updated, "ACCESS_LINK", now, "SUPPORT_GUEST_ACCESS_LINK");
       }
     }
-    return updated;
+    return { updated, notification };
   });
+  if (result?.notification) {
+    const dispatchNotification = dependencies.dispatchNotification || require("../notifications/notification.service").dispatchNotification;
+    Promise.resolve(dispatchNotification(result.notification)).catch((error) => {
+      console.warn("Support status notification dispatch warning:", error.message);
+    });
+  }
+  return result?.updated || null;
 }
 
 async function incrementRateLimit({ key, limit, windowMs }, dependencies = {}) {
@@ -564,10 +635,12 @@ module.exports = {
   requestGuestAccess,
   listUserTickets,
   getUserTicket,
+  getUserTicketByNumber,
   getGuestTicket,
   addRequesterMessage,
   listAdminTickets,
   getAdminQueueSummary,
+  listFailedSupportEmails,
   retryFailedSupportEmail,
   getAdminTicket,
   addAdminMessage,
