@@ -1,4 +1,6 @@
 const { Server } = require("socket.io");
+const { protect } = require("../middlewares/auth.middleware");
+const { canUserAccessMemory } = require("../services/memoryAccess.service");
 
 let ioInstance = null;
 
@@ -10,29 +12,69 @@ const initializeSocket = (server) => {
     },
   });
 
+  io.use(async (socket, next) => {
+    const token = socket.handshake.auth?.token;
+    if (!token || typeof token !== "string") {
+      return next(Object.assign(new Error("Authentication required"), { data: { code: "AUTH_REQUIRED" } }));
+    }
+
+    const request = {
+      headers: {
+        authorization: `Bearer ${token}`,
+        "user-agent": socket.handshake.headers["user-agent"] || "",
+        "x-forwarded-for": socket.handshake.headers["x-forwarded-for"] || "",
+      },
+      ip: socket.handshake.address,
+      skipSessionRegistration: true,
+    };
+    const response = {
+      statusCode: 401,
+      status(code) { this.statusCode = code; return this; },
+      json(body) {
+        const error = new Error(body?.message || "Socket authentication failed");
+        error.data = { code: body?.code || "AUTH_INVALID", status: this.statusCode };
+        next(error);
+      },
+    };
+
+    try {
+      await protect(request, response, () => {
+        if (!request.user?.id) {
+          return next(Object.assign(new Error("Authenticated user was not found"), { data: { code: "AUTH_INVALID" } }));
+        }
+        socket.data.userId = request.user.id;
+        next();
+      });
+    } catch (error) {
+      next(Object.assign(new Error("Socket authentication failed"), { data: { code: "AUTH_INVALID" } }));
+    }
+  });
+
   ioInstance = io;
 
   io.on("connection", (socket) => {
     console.log(`Socket connected: ${socket.id}`);
+    socket.join(`user:${socket.data.userId}`);
+    console.log(`Socket ${socket.id} joined its authenticated user room`);
 
-    socket.on("join:user_room", (userId) => {
-      if (userId) {
-        socket.join(`user:${userId}`);
-        console.log(`Socket ${socket.id} joined room user:${userId}`);
-      }
-    });
+    socket.on("join:memory_room", async (requestedMemoryId) => {
+      const memoryId = typeof requestedMemoryId === "string" ? requestedMemoryId.trim() : "";
+      if (!/^[A-Za-z0-9_-]{1,128}$/.test(memoryId)) return;
 
-    socket.on("join:memory_room", (memoryId) => {
-      if (memoryId) {
-        socket.join(`memory:${memoryId}`);
-        console.log(`Socket ${socket.id} joined room memory:${memoryId}`);
-      }
-    });
-
-    socket.on("leave:memory_room", (memoryId) => {
-      if (memoryId) {
+      try {
+        const allowed = await canUserAccessMemory({ memoryId, userId: socket.data.userId });
+        if (allowed) socket.join(`memory:${memoryId}`);
+        else socket.leave(`memory:${memoryId}`);
+      } catch (error) {
         socket.leave(`memory:${memoryId}`);
-        console.log(`Socket ${socket.id} left room memory:${memoryId}`);
+        console.warn("Socket memory-room authorization failed:", error.message);
+      }
+    });
+
+    socket.on("leave:memory_room", (requestedMemoryId) => {
+      const memoryId = typeof requestedMemoryId === "string" ? requestedMemoryId.trim() : "";
+      if (/^[A-Za-z0-9_-]{1,128}$/.test(memoryId)) {
+        socket.leave(`memory:${memoryId}`);
       }
     });
 
@@ -52,12 +94,19 @@ const sendNotificationToUser = (userId, notificationData) => {
 };
 
 const sendMemoryEvent = (memoryId, eventName, data) => {
-  if (ioInstance && memoryId) {
-    // Broadcast to specific memory room AND emit to all connected clients for active modals
-    ioInstance.to(`memory:${memoryId}`).emit(eventName, data);
-    ioInstance.emit(eventName, data);
-    console.log(`Broadcasted memory event ${eventName} for memory:${memoryId}`);
-  }
+  if (!ioInstance || typeof memoryId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(memoryId)) return;
+
+  const room = `memory:${memoryId}`;
+  void (async () => {
+    const sockets = await ioInstance.in(room).fetchSockets();
+    await Promise.all(sockets.map(async (socket) => {
+      const allowed = await canUserAccessMemory({ memoryId, userId: socket.data?.userId });
+      if (allowed) socket.emit(eventName, data);
+      else await socket.leave(room);
+    }));
+  })().catch((error) => {
+    console.warn("Could not dispatch authorized memory event:", error.message);
+  });
 };
 
 module.exports = {

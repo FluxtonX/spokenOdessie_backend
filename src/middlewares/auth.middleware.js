@@ -70,8 +70,10 @@ const protect = async (req, res, next) => {
         }
 
         const sessionJti = decodedFirebase.jti || decodedFirebase.sub || `fb-${dbUser.id}`;
-        const { registerUserSession } = require("../services/session.service");
-        registerUserSession({ userId: dbUser.id, sessionJti, req }).catch(() => {});
+        if (!req.skipSessionRegistration) {
+          const { registerUserSession } = require("../services/session.service");
+          registerUserSession({ userId: dbUser.id, sessionJti, req }).catch(() => {});
+        }
 
         req.user = {
           id: dbUser.id,
